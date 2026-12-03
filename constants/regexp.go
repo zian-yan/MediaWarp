@@ -52,7 +52,7 @@ type JellyfinRegexps struct {
 
 var JellyfinRegexp = &JellyfinRegexps{
 	Router: JellyfinRouterRegexps{
-		VideosHandler:      regexp.MustCompile(`/Videos/[\w-]+/(stream|original)(\.\w+)?$`),
+		VideosHandler:      regexp.MustCompile(`(?i)/Videos/[\w-]+/(stream|original)(\.\w+)?$`),
 		ModifyPlaybackInfo: regexp.MustCompile(`^/Items/\w+/PlaybackInfo$`),
 		SubtitleStream:     regexp.MustCompile(`(?i)^/Videos/(?P<item>[^/]+)/(?:[^/]+/)?Subtitles/(?P<index>\d+)/`),
 	},
