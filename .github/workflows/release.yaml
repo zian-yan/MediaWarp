@@ -8,7 +8,6 @@ on:
 permissions:
   contents: write
   packages: write
-  actions: read
 
 jobs:
   metadata:
@@ -28,33 +27,28 @@ jobs:
     name: Run CI checks
     uses: ./.github/workflows/ci.yaml
 
-  build-binary:
-    needs: [metadata, ci]
-    uses: ./.github/workflows/build-binary.yaml
-    with:
-      version: ${{ github.ref_name }}
-      commit_hash: ${{ github.sha }}
-      build_date: ${{ needs.metadata.outputs.build_date }}
-
+  # 发布物只有镜像：二进制仅由 build-docker 内部按镜像平台条件构建，不单独发布
   build-docker:
-    needs: build-binary
+    needs: [metadata, ci]
     uses: ./.github/workflows/build-docker.yaml
     with:
       push: true
       tags: |
         type=ref,event=tag
         type=raw,value=latest
+      version: ${{ github.ref_name }}
+      commit_hash: ${{ github.sha }}
+      build_date: ${{ needs.metadata.outputs.build_date }}
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   github-release:
     name: Create GitHub Release
-    needs: [build-binary, build-docker]
+    needs: build-docker
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -62,57 +56,6 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
-
-      - name: Download binary artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: MediaWarp_*
-          path: dist/input
-
-      - name: Package release files
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          input_dir="${GITHUB_WORKSPACE}/dist/input"
-          output_dir="${GITHUB_WORKSPACE}/dist/release"
-          mkdir -p "${output_dir}"
-
-          for artifact_dir in "${input_dir}"/MediaWarp_*; do
-            [[ -d "${artifact_dir}" ]] || continue
-
-            target="${artifact_dir##*/MediaWarp_}"
-            package_dir="${GITHUB_WORKSPACE}/dist/package/${target}"
-            mkdir -p "${package_dir}"
-
-            shopt -s nullglob
-            bins=("${artifact_dir}"/*)
-            shopt -u nullglob
-
-            if (( ${#bins[@]} != 1 )); then
-              echo "Expected exactly one binary in ${artifact_dir}, found ${#bins[@]}" >&2
-              exit 1
-            fi
-
-            bin_path="${bins[0]}"
-            bin_name="$(basename "${bin_path}")"
-
-            cp "${bin_path}" "${package_dir}/${bin_name}"
-            cp LICENSE "${package_dir}/LICENSE"
-            cp README.md "${package_dir}/README.md"
-            cp config/config.yaml.example "${package_dir}/config.yaml.example"
-
-            pushd "${package_dir}" > /dev/null
-
-            if [[ "${bin_name}" == *.exe ]]; then
-              zip -r "${output_dir}/MediaWarp_${{ github.ref_name }}_${target}.zip" "${bin_name}" LICENSE README.md config.yaml.example
-            else
-              chmod +x "${bin_name}"
-              tar czf "${output_dir}/MediaWarp_${{ github.ref_name }}_${target}.tar.gz" "${bin_name}" LICENSE README.md config.yaml.example
-            fi
-
-            popd > /dev/null
-          done
 
       # 生成 changelog：区间由 scripts/changelog.sh 界定（上一个版本 tag..当前 tag）
       - name: Generate Release Body
@@ -138,10 +81,9 @@ jobs:
             echo "${DELIM}"
           } >> "${GITHUB_OUTPUT}"
 
+      # 只创建 release 记录用于承载 changelog，不再上传任何二进制附件
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           body: ${{ steps.release_body.outputs.body }}
-          files: |
-            dist/release/MediaWarp_*

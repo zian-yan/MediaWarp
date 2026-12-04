@@ -149,6 +149,45 @@ jobs:
             echo "::endgroup::"
           done
 
+  # 只校验真正会发布的系统：镜像当前只提供 linux/amd64 与 linux/arm64，
+  # 因此不再为 macOS / Windows 做编译校验；新增镜像平台时同步在这里补充。
+  build-check:
+    name: Verify build for ${{ matrix.platform.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: linux/amd64
+            goarch: amd64
+          - target: linux/arm64
+            goarch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Build for ${{ matrix.platform.target }}
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.platform.goarch }}
+        run: |
+          set -euo pipefail
+          # 跨架构只验证能否编译通过，不执行产物（runner 是本机 amd64）
+          go build -trimpath -ldflags "-s -w" -o "${RUNNER_TEMP}/MediaWarp_${{ matrix.platform.goarch }}" .
+
+  # 源码构建版 Dockerfile 的构建校验，只在本机架构（linux/amd64）上验证可构建
   docker-build:
     name: Validate Docker image build
     runs-on: ubuntu-latest

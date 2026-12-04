@@ -1,5 +1,7 @@
 name: Build Docker
 
+# 发布物只有 Docker 镜像，因此二进制不再是独立产物：
+# 只有镜像需要的平台才会交叉编译二进制，产物仅供 Dockerfile.ci 打包，不对外发布。
 on:
   workflow_call:
     inputs:
@@ -12,10 +14,25 @@ on:
         required: true
         type: string
       platforms:
-        description: "Comma separated target platforms"
+        description: "Comma separated target platforms; binaries are built only for these platforms"
         required: false
         type: string
         default: "linux/amd64,linux/arm64"
+      version:
+        description: "Version string injected into the binary"
+        required: false
+        type: string
+        default: ""
+      commit_hash:
+        description: "Commit hash injected into the binary"
+        required: false
+        type: string
+        default: ""
+      build_date:
+        description: "RFC3339 build date injected into the binary"
+        required: false
+        type: string
+        default: ""
     secrets:
       # 均为可选：未配置时只发布到 ghcr.io，不会因此让整个流程失败
       DOCKERHUB_USERNAME:
@@ -29,8 +46,105 @@ permissions:
   packages: write # 推送 ghcr.io 需要
 
 jobs:
+  # 条件构建：只有 inputs.platforms 列出的平台才会产出二进制。
+  # 新增镜像平台时只需在 METADATA 的 case 分支里补充映射，构建矩阵会自动扩张。
+  prepare-binaries:
+    name: Resolve binary build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Map image platforms to binary targets
+        id: matrix
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+
+          json="["
+          sep=""
+          for platform in ${PLATFORMS//,/ }; do
+            case "${platform}" in
+              linux/amd64) goarch=amd64 ;;
+              linux/arm64) goarch=arm64 ;;
+              *)
+                echo "::error::不支持的镜像平台：${platform}（当前仅支持 linux/amd64、linux/arm64）" >&2
+                exit 1
+                ;;
+            esac
+
+            json+="${sep}{\"platform\":\"${platform}\",\"target\":\"linux_${goarch}\",\"goarch\":\"${goarch}\"}"
+            sep=","
+          done
+          json+="]"
+
+          if [[ "${json}" == "[]" ]]; then
+            echo "::error::inputs.platforms 为空，无法确定需要构建哪些二进制" >&2
+            exit 1
+          fi
+
+          echo "${json}"
+          echo "matrix=${json}" >> "${GITHUB_OUTPUT}"
+
+  build-binaries:
+    name: Build image binary for ${{ matrix.platform }}
+    needs: prepare-binaries
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare-binaries.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binary
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          APP_VERSION: ${{ inputs.version || github.ref_name }}
+          COMMIT_HASH: ${{ inputs.commit_hash || github.sha }}
+          BUILD_DATE: ${{ inputs.build_date }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${BUILD_DATE}" ]]; then
+            BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          fi
+
+          output_dir="dist/build/${{ matrix.target }}"
+          mkdir -p "${output_dir}"
+
+          go build \
+            -trimpath \
+            -ldflags "-s -w -X github.com/AkimioJR/MediaWarp/internal/config.appVersion=${APP_VERSION} -X github.com/AkimioJR/MediaWarp/internal/config.commitHash=${COMMIT_HASH} -X github.com/AkimioJR/MediaWarp/internal/config.buildDate=${BUILD_DATE}" \
+            -o "${output_dir}/MediaWarp" \
+            .
+
+      # 中间产物：只服务于本次镜像构建，保留 1 天后自动清理
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: MediaWarp_${{ matrix.target }}
+          path: dist/build/${{ matrix.target }}/MediaWarp
+          if-no-files-found: error
+          retention-days: 1
+
   build-docker:
     name: Build Docker Image
+    needs: build-binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -88,7 +202,7 @@ jobs:
               linux/amd64) target=linux_amd64 ;;
               linux/arm64) target=linux_arm64 ;;
               *)
-                echo "不支持的平台：${platform}，请先在 build-binary.yaml 的构建矩阵中补充" >&2
+                echo "不支持的平台：${platform}，请先在 build-docker.yaml 的 prepare-binaries 中补充映射" >&2
                 exit 1
                 ;;
             esac
@@ -96,7 +210,7 @@ jobs:
             src="dist/input/MediaWarp_${target}/MediaWarp"
             dst="targets/${platform}/MediaWarp"
             if [[ ! -f "${src}" ]]; then
-              echo "缺少二进制产物 ${src}，请确认 build-binary 作业已上传该平台" >&2
+              echo "缺少二进制产物 ${src}，请确认 build-binaries 作业已上传该平台" >&2
               exit 1
             fi
 

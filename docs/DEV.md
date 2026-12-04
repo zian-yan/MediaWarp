@@ -66,7 +66,19 @@ MEDIAWARP
 
 ## Docker 镜像与发布
 
-三个工作流分工：`build-binary.yaml` 交叉编译 6 个平台二进制（Linux amd64/arm64、macOS amd64/arm64、Windows amd64/arm64）→ `build-docker.yaml` 把其中 Linux 的两个打进镜像并推送 → `dev.yaml`（push main）/`release.yaml`（push tag）负责编排。
+发布物只有 Docker 镜像：GitHub Release / pre-release 只承载 changelog 说明，**不再上传任何二进制附件**。唯一的例外是构建镜像所必需的二进制，它由镜像流水线内部按需生成，不对外发布。
+
+工作流分工：
+
+- `build-docker.yaml`（`workflow_call`）：自包含地先构建镜像所需二进制（`prepare-binaries` 按 `platforms` 生成构建矩阵 → `build-binaries` 交叉编译并上传为 1 天有效期的中间 artifact → `build-docker` 打包推送镜像）
+- `dev.yaml`（push main）：推送 `prerelease-<short sha>` / `prerelease-latest` 镜像，并创建 `pre-release`（无附件）
+- `release.yaml`（push tag）：先跑 CI → 推送 `<tag>` / `latest` 镜像 → 用 changelog 创建 GitHub Release（无附件）
+
+镜像所需二进制的条件构建规则：
+
+- 只为 `inputs.platforms` 里列出的平台构建，默认 `linux/amd64,linux/arm64`；该输入为空或出现未映射的平台时，`prepare-binaries` 直接报错退出，不会产出多余二进制
+- 二进制命名与目录固定为 `MediaWarp_linux_<goarch>` / `dist/build/linux_<goarch>/MediaWarp`，上传后仅作为中间产物，retention 1 天
+- 镜像本身仍只支持 `linux/amd64` 与 `linux/arm64`；新增平台需同时改 `prepare-binaries` 的 `case`、`Prepare Docker build binaries` 的 `case`，以及 `ci.yaml` 的 `build-check` 矩阵
 
 `build-docker.yaml` 为 `workflow_call`，输入参数：
 
@@ -74,7 +86,8 @@ MEDIAWARP
 | --- | --- |
 | `push` | 是否推送镜像；`false` 仅构建 |
 | `tags` | `docker/metadata-action` 的 tag 规则，如 `type=ref,event=tag` |
-| `platforms` | 目标平台，默认 `linux/amd64,linux/arm64` |
+| `platforms` | 目标平台，默认 `linux/amd64,linux/arm64`；同时决定需要构建哪些二进制 |
+| `version` / `commit_hash` / `build_date` | 注入二进制的版本信息，缺省时回落到 `github.ref_name` / `github.sha` / 当前 UTC 时间 |
 
 发布目标（自动判断）：
 
@@ -82,9 +95,13 @@ MEDIAWARP
 - `docker.io/<DOCKERHUB_USERNAME>/mediawarp`：仅当 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN` 都已配置时才发布，未配置会在日志里给出 notice 并跳过
 - 镜像名统一转小写（GitHub 仓库名含大写时 ghcr 会拒绝推送）
 
-产物映射：`docker/Dockerfile.ci` 用 `COPY --chmod=755 targets/${TARGETPLATFORM}/MediaWarp`，所以工作流把 artifact 按 `targets/linux/amd64/MediaWarp`、`targets/linux/arm64/MediaWarp` 摆放。目前只支持 `linux/amd64` 与 `linux/arm64` 两个平台，平台与 artifact 的对应关系写在同一处的 `case` 分支里；新增平台需同时改 `build-binary.yaml` 矩阵与这个 `case`，否则会在准备阶段显式报错。
+产物映射：`docker/Dockerfile.ci` 用 `COPY --chmod=755 targets/${TARGETPLATFORM}/MediaWarp`，所以工作流把 artifact 按 `targets/linux/amd64/MediaWarp`、`targets/linux/arm64/MediaWarp` 摆放，与 `platforms` 一一对应，缺任一平台的二进制会在准备阶段显式报错。
 
 `docker/Dockerfile` 是源码构建版（多阶段，`golang` 构建 + `alpine` 运行），供本地构建与 CI 校验使用；CI 的 `docker-build` 作业只构建不推送。
+
+## CI 覆盖的系统
+
+CI 只校验会真正发布的系统：`gofmt` / `go vet` / `govulncheck` 在单个 Ubuntu runner 上跑一次，`build-check` 交叉编译 `linux/amd64` 与 `linux/arm64`，`docker-build` 在 `linux/amd64` 上验证源码构建版镜像可构建。macOS / Windows 已不在发布范围，因此不再做编译或构建校验。
 
 ## Release 正文（changelog）的版本区间
 
